@@ -1,0 +1,193 @@
+name: Build NoteCraft Android from upstream release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "AlienTechSoftware/notecraft upstream release tag to build"
+        type: string
+        default: "v0.0.42"
+      release_tag:
+        description: "Standalone release tag on this repo (leave empty to use v<version>)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: notecraft-build-android
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+    steps:
+      - name: Checkout port repository
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream NoteCraft release
+        uses: actions/checkout@v4
+        with:
+          repository: AlienTechSoftware/notecraft
+          ref: ${{ inputs.upstream_tag }}
+          path: upstream
+          fetch-depth: 1
+          lfs: true
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Read upstream version
+        run: |
+          set -euo pipefail
+          VER=$(python3 - <<'PY'
+          import tomllib
+          with open("upstream/Cargo.toml", "rb") as f:
+              d = tomllib.load(f)
+          print(d["workspace"]["package"]["version"])
+          PY
+          )
+          if [ -z "$VER" ]; then echo "could not read upstream workspace version" >&2; exit 1; fi
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="v$VER"; fi
+          SHA=$(git -C upstream rev-parse HEAD)
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "UPSTREAM_SHA=$SHA" >> "$GITHUB_ENV"
+          {
+            echo "### NoteCraft Android build"
+            echo "- Upstream: \`AlienTechSoftware/notecraft\` @ \`$UPSTREAM_TAG\` (\`$SHA\`)"
+            echo "- Version: \`$VER\`"
+            echo "- Standalone release tag: \`$TAG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare Android toolchain (upstream android/ci-setup.sh)
+        working-directory: upstream
+        run: bash android/ci-setup.sh
+
+      - name: Cache Rust/Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream -> target
+          cache-on-failure: true
+
+      - name: Ensure Welcome notebook demo assets exist
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          if [ -d docs/demo/DemoNotebook/html/00-start ] && [ -d docs/demo/DemoNotebook/cmgfm/00-start ]; then
+            echo "demo assets already present in upstream tree"
+          else
+            echo "demo assets missing; running cargo xtask demo"
+            cargo xtask demo
+          fi
+
+      - name: Decode release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.NOTECRAFT_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.NOTECRAFT_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "NOTECRAFT_KEYSTORE_B64 / NOTECRAFT_KEYSTORE_PASSWORD secrets are missing" >&2
+            exit 1
+          fi
+          KS="$RUNNER_TEMP/notecraft-release.p12"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS"
+          chmod 600 "$KS"
+          keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" >/dev/null
+          echo "ANDROID_KEYSTORE=$KS" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_KEYSTORE_PASSWORD<<__NC_KP__"
+            printf '%s\n' "$KEYSTORE_PASSWORD"
+            echo "__NC_KP__"
+          } >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=notecraft" >> "$GITHUB_ENV"
+
+      - name: Build APK (upstream android/build.sh)
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          bash android/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Verify APK
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          APK="dist/android/notecraft-${VERSION}-android-arm64.apk"
+          test -s "$APK"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          NDK="${ANDROID_NDK_HOME:?missing ANDROID_NDK_HOME}"
+          {
+            echo "#### APK: $APK ($(stat -c %s "$APK") bytes)"
+            echo "#### sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "#### aapt2 dump badging"
+            "$BT/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|application-label:|launchable-activity)" || true
+            echo "#### apksigner verify --print-certs"
+            "$BT/apksigner" verify --min-sdk-version 26 --print-certs "$APK"
+            echo "#### zipalign -c -P 16 4"
+            "$BT/zipalign" -c -P 16 4 "$APK" && echo "zipalign -P 16 4: OK"
+            echo "#### zipalign -c 4"
+            "$BT/zipalign" -c 4 "$APK" && echo "zipalign 4: OK"
+            TMPD=$(mktemp -d)
+            (cd "$TMPD" && unzip -q "$OLDPWD/$APK" "lib/arm64-v8a/libnotecraft_android.so")
+            echo "#### llvm-readelf -h lib/arm64-v8a/libnotecraft_android.so"
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$TMPD/lib/arm64-v8a/libnotecraft_android.so" | grep -E "Class|Machine|OS/ABI"
+            echo "#### llvm-readelf -l (LOAD alignment)"
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -l "$TMPD/lib/arm64-v8a/libnotecraft_android.so" | grep -E "LOAD|Align" | head -12
+            echo "#### APK entries (top-level)"
+            unzip -l "$APK" | head -25
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish standalone GitHub Release
+        run: |
+          set -euo pipefail
+          APK="upstream/dist/android/notecraft-${VERSION}-android-arm64.apk"
+          NAME="notecraft-${VERSION}-android-arm64.apk"
+          OUT="$(mktemp -d)"
+          cp "$APK" "$OUT/$NAME"
+          (cd "$OUT" && sha256sum "$NAME" > SHA256SUMS.txt)
+          echo "--- SHA256SUMS.txt ---"; cat "$OUT/SHA256SUMS.txt"
+          SHA256="$(cut -d' ' -f1 "$OUT/SHA256SUMS.txt")"
+          TAG="$RELEASE_TAG"
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "NoteCraft $VERSION for Android (arm64-v8a)" \
+              --notes "Cross-compiled from upstream AlienTechSoftware/notecraft tag $UPSTREAM_TAG (commit $UPSTREAM_SHA) using upstream's official android/ crate and android/build.sh on a GitHub Actions ubuntu-latest runner (NDK 27.2.12479018, SDK 35, Rust 1.100.1). Package com.alientechsoftware.notecraft; version $VERSION (versionCode derived from upstream version); arm64-v8a only, minSdk 26, targetSdk 35. Signed with the persistent NoteCraft port release key (v1+v2+v3 signatures; future builds update in place). Verified on the runner with aapt2 badging, apksigner verify --print-certs and zipalign; not tested on a physical device. SHA256 ($NAME): $SHA256. Upstream: https://github.com/AlienTechSoftware/notecraft (licensed MIT OR Apache-2.0). This is an unofficial community build."
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$OUT/$NAME" "$OUT/SHA256SUMS.txt" --clobber
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.name==\"$NAME\") | \"STANDALONE_ASSET name=\(.name) size=\(.size) digest=\(.digest) state=\(.state)\""
+
+      - name: Publish APK into shared suite feed (tzhazuma/artcraft-android v2026.12.22)
+        env:
+          GH_TOKEN: ${{ secrets.SUITE_FEED_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then echo "SUITE_FEED_TOKEN secret is missing" >&2; exit 1; fi
+          APK="upstream/dist/android/notecraft-${VERSION}-android-arm64.apk"
+          python3 scripts/publish-suite-asset.py \
+            --apk "$APK" \
+            --asset-name "notecraft-${VERSION}-android-arm64.apk" \
+            --repo tzhazuma/artcraft-android \
+            --tag v2026.12.22 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: notecraft-build-log-${{ github.run_id }}
+          path: |
+            build.log
+            upstream/target/android-apk
+          if-no-files-found: ignore
+          retention-days: 14
